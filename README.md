@@ -1,0 +1,148 @@
+# 流浪动物领养智能助手（RAG + Agent）
+
+一个基于「流浪动物线上救助平台」（SSM 毕设项目）的智能问答助手：**规则问题走 RAG 检索 + DeepSeek 回答，数据问题调平台的真实接口**，模型自己决定用哪个工具，回答附带资料出处。
+
+## 它能做什么（示例）
+
+| 你问 | 它做什么 | 回答节选 |
+|---|---|---|
+| 上次申请被驳回了，我还能重新申请吗？ | 调 `search_rules`（RAG） | 可以。已经被驳回的申请不算重复……依据资料第1块、第2块、第3块 |
+| 平台上一共有几只宠物？ | 调 `list_pets`（毕设接口） | 共 7 只，编号 1–7，均为「已领养」 |
+| 编号 1 的宠物现在什么状态？如果它已领养，别人还能再申请吗？ | **同时调** `get_pet_detail` + `search_rules` | 已领养；不能再申请（前台不显示按钮 + 后端拦截） |
+| 编号 999 的宠物详情？ | `get_pet_detail` 报错 | 没有找到编号为 999 的宠物（后端返回 HTTP 500），可能这个编号不存在 |
+| （Tomcat 关着）有几只宠物？ | 工具失败但**不崩溃** | 宠物列表查询工具暂时连接不上，请稍后再试 |
+
+## 架构（一张图）
+
+```
+              浏览器 / 调用方
+                   │  POST /chat  {"question": "..."}
+                   ▼
+        ┌─────────────────────┐
+        │  FastAPI (uvicorn)  │   assistant_api.py   :8000
+        │  GET /health        │   自动文档 /docs（静态 swagger-ui，本机加载）
+        │  POST /chat         │
+        └─────────┬───────────┘
+                  ▼
+        ┌─────────────────────┐
+        │  Agent 多步循环       │   agent_v3.py  ask_agent()
+        │  （最多 6 轮）        │
+        └─────────┬───────────┘
+                  │ 第 1 趟：问题 + 3 个工具说明书
+                  ▼
+        ┌─────────────────────┐
+        │   DeepSeek API      │   deepseek-chat · function calling
+        └─────────┬───────────┘
+                  │ 返回 tool_calls（调谁、什么参数）
+                  ▼
+        ┌───────────────────────────────┐
+        │ safe_call_tool 执行工具         │
+        │  ① list_pets()                 │──► GET /ssm73037u63/chongwulingyang/list
+        │  ② get_pet_detail(pet_id)      │──► GET /ssm73037u63/chongwulingyang/detail/{id}
+        │  ③ search_rules(query)         │──► 18 块规则资料 embedding（bge-m3）
+        │                                │    hybrid α=0.5：0.5 余弦 + 0.5 bigram → top3
+        └─────────┬─────────────────────┘
+                  │ 工具结果（出错时是 {"error": "..."}）作为 role=tool 消息
+                  ▼
+        第 2 趟 → DeepSeek → 最终回答（+ 注明依据资料第几块）
+                  │
+                  ▼
+        {"answer": "...", "steps": [{"round":1,"tool":"...","args":{...}}]}
+```
+
+## 目录
+
+```
+E:\develop\rag\
+├─ assistant_api.py        FastAPI 接口（/health、/chat、/docs）
+├─ agent_v3.py             Agent 核心（3 个工具 + 多步循环 + safe_call_tool 错误处理）
+├─ agent_v1.py / agent_v2.py  教学用：单工具 / 双工具版
+├─ rag_v1.py / rag_v2.py   RAG 检索版（v1 纯余弦 / v2 hybrid α=0.5）
+├─ docs\                   3 篇共 6 块规则资料（领养申请、审核、防重复）
+├─ extra_docs\             6 篇共 12 块同领域干扰资料（喂养、捐赠、寻主、论坛、私聊收藏、系统管理）
+├─ static\                 本机的 swagger-ui.css / swagger-ui-bundle.js（给 /docs 用）
+├─ eval_*.py, hybrid_demo.py, query_rewrite_demo.py, multi_query_demo.py
+│                          评测与实验脚本（含各自 *_result.txt 结果）
+├─ README.md               本文件
+└─ （密钥不在仓内：E:\develop\APIKey\APIKey.txt 的 siliconflow 段 + deepseek）
+```
+
+## 技术栈
+
+- Python 3.14（标准库 urllib + math 手写余弦；无 Agent 框架）
+- DeepSeek `deepseek-chat`（OpenAI 兼容 chat/completions，function calling）
+- SiliconFlow `BAAI/bge-m3`（文本 → 1024 维 embedding）
+- FastAPI + uvicorn（Web 接口 + 自动文档）
+- 数据来源：SSM 毕设平台（Tomcat :8080，MySQL :33061）
+
+## 如何运行
+
+1. **启动毕设后端**：MySQL(33061) + Tomcat(8080)，确认  
+   `http://localhost:8080/ssm73037u63/chongwulingyang/list` 返回 200。
+2. **准备密钥**：`E:\develop\APIKey\APIKey.txt` 中要有 DeepSeek 密钥和
+   ```
+   siliconflow:
+   <你的密钥>
+   https://api.siliconflow.cn/v1
+   ```
+3. **安装依赖**：`python -m pip install fastapi uvicorn`
+4. **启动 API**（在 `E:\develop\rag`）：
+   ```
+   python -m uvicorn assistant_api:app --app-dir E:/develop/rag --host 127.0.0.1 --port 8000
+   ```
+5. 浏览器打开 **http://127.0.0.1:8000/docs** → `POST /chat` → Try it out →
+   ```json
+   {"question": "平台上一共有几只宠物？"}
+   ```
+   → Execute。
+
+命令行直接测 Agent（不经过 API）：
+
+```
+python agent_v3.py
+```
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | `{"status": "ok"}` |
+| POST | `/chat` | 请求 `{"question": "..."}`；响应 `{"answer": "...", "steps": [...]}` |
+| GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
+
+## 三个工具
+
+| 工具 | 参数 | 实际动作 |
+|---|---|---|
+| `list_pets` | 无 | GET `/chongwulingyang/list`，返回 id/名字/类别/性别/状态 |
+| `get_pet_detail` | `pet_id: integer` | GET `/chongwulingyang/detail/{id}`，返回年龄/健康/详情/状态/登记时间；404/500 翻译成“没有找到” |
+| `search_rules` | `query: string` | 18 块规则资料 hybrid 检索：`0.5×余弦 + 0.5×bigram` → 取前 3 块原文 |
+
+## 评测结果（自建评测集，18 块资料库）
+
+| 检索方案 | 原话式 20 题 hit@3 | 大白话 20 题 hit@3 | 大白话 hit@1 |
+|---|---|---|---|
+| bigram 字面（v0） | 95% | 40% | 20% |
+| embedding 余弦（v1） | 100% | 85% | 60% |
+| hybrid α=0.5（v2，采用） | 100% | **95%** | 55% |
+| 只用改写问句检索 | — | 80% | 45% |
+| multi-query max | — | 90% | 45% |
+
+> 注：小样本（20 题、18 块、干扰资料 12 块），调参（α=0.5）是在同一评测集上选的，存在过拟合风险；随机基线 hit@3 ≈ 3/18 ≈ 17%。
+
+## 已知限制（诚实清单）
+
+- **无多轮记忆**：每次 `/chat` 都是全新对话，不记得上一句。
+- **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
+- **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
+- **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
+- **评测集小**：20 题、单资料库。
+- **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
+
+## 后续可以做的
+
+- 多轮会话（保存 messages 历史）+ `session_id`
+- 接口超时 + 指数退避重试；embedding 结果缓存
+- 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
+- 扩充评测集到 50–100 题，划分调参集/测试集
+- 把助手挂到毕设前端页面（聊天窗口）
