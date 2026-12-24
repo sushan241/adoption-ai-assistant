@@ -73,6 +73,7 @@
     const input = document.getElementById("question");
     // 找到输入框，存进变量 input
     const sendBtn = document.getElementById("sendBtn");
+    const history = [];
     // 找到发送按钮，存进变量 sendBtn
 
     input.addEventListener("keydown", function (e) {
@@ -131,7 +132,7 @@
           // 方法 POST，和 FastAPI 的 @app.post("/chat") 对应
           headers: { "Content-Type": "application/json" },
           // 告诉后端：请求体是 JSON 格式
-          body: JSON.stringify({ question: q }),
+          body: JSON.stringify({ question: q, history: history }),
           // 请求体：把 {question: 问题} 转成 JSON 字符串
         });
         // await 等服务器返回后再往下走
@@ -153,6 +154,10 @@
         thinking.remove();
         // 删掉"思考中…"那条消息
         addMsg(data.answer, "bot", stepsText);
+        history.push({ role: "user", content: q });
+        // 把这一轮用户的问题记到 history 末尾
+        history.push({ role: "assistant", content: data.answer });
+        // 把助手的回答也记到 history 末尾，下一问会自动带上这两条
         // 显示真正的回答，附带调用了什么工具
       } catch (err) {
         // 请求失败会进这里

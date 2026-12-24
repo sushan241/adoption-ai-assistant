@@ -176,11 +176,13 @@ def safe_call_tool(name, raw_args):
         return args, json.dumps({"error": f"工具 {name} 执行失败：{type(e).__name__}: {str(e)[:80]}"},
                                 ensure_ascii=False)
 
-def ask_agent(question, max_rounds=6):
+def ask_agent(question, history=None, max_rounds=6):
     """核心入口：给一个问题，返回 {"answer": 最终回答, "steps": [调用过的工具和参数]}"""
     steps = []
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": question}]
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": question})
     for round_no in range(1, max_rounds + 1):
         msg = chat(messages)
         if not msg.get("tool_calls"):

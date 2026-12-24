@@ -108,9 +108,10 @@ python agent_v3.py
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | `{"status": "ok"}` |
-| POST | `/chat` | 请求 `{"question": "..."}`；响应 `{"answer": "...", "steps": [...]}` |
+| POST | `/chat` | 请求 `{"question": "...", "history": [...]}`（history 可选：之前的对话数组）；响应 `{"answer": "...", "steps": [...]}` |
 | GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
 | GET | `/` | 网页聊天界面 `static/chat.html`（不在自动文档中显示） |
+
 ## 三个工具
 
 | 工具 | 参数 | 实际动作 |
@@ -133,7 +134,7 @@ python agent_v3.py
 
 ## 已知限制（诚实清单）
 
-- **无多轮记忆**：每次 `/chat` 都是全新对话，不记得上一句。
+- **多轮记忆存在前端**：history 由页面 JS 保存、每次全量回传，刷新页面即清空；只存问答文本、不含工具调用记录（模型有时会猜而不调工具）；历史上限未做滑动窗口；客户端传来的 history 未校验信任。
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
@@ -142,7 +143,7 @@ python agent_v3.py
 
 ## 后续可以做的
 
-- 多轮会话（保存 messages 历史）+ `session_id`
+- 多轮对话升级：history 改存后端（按 `session_id`）+ 滑动窗口/摘要 + 保留工具调用记录
 - 接口超时 + 指数退避重试；embedding 结果缓存
 - 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
 - 扩充评测集到 50–100 题，划分调参集/测试集
@@ -152,3 +153,4 @@ python agent_v3.py
 
 - 2026-12-23：首次提交（RAG 评测 + Agent 三工具 + FastAPI 服务）
 - 2026-12-24：新增网页聊天界面 `static/chat.html`（`GET /`），支持输入框 + 快捷提问按钮，前端调用 `POST /chat` 并展示工具调用轨迹
+- 2026-12-24：支持多轮对话记忆（前端保存 history，`/chat` 增加可选 `history` 字段，`ask_agent(question, history)` 把历史拼进 messages）

@@ -34,8 +34,8 @@ def custom_docs():
 
 
 class ChatRequest(BaseModel):
-    question: str                  # 请求体必须长这样：{"question": "..."}
-
+    question: str                  # 请求体：{"question": "..."}
+    history: list = []             # 可选：之前的对话 [{"role":"user","content":"..."}, ...]；不传就是空列表
 
 class ChatResponse(BaseModel):
     answer: str
@@ -51,8 +51,7 @@ def health():
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """核心接口：收问题 → 让 Agent 跑（可能调多个工具）→ 返回回答 + 调用轨迹"""
-    return ask_agent(req.question)
-
+    return ask_agent(req.question, req.history)
 
 @app.get("/", include_in_schema=False)
 def chat_page():
