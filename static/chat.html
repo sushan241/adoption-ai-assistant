@@ -1,0 +1,173 @@
+
+<!DOCTYPE html>
+<!-- 声明：这是 HTML5 网页，浏览器按现代标准渲染 -->
+<html lang="zh-CN">
+<!-- html 标签包住整个网页；lang="zh-CN" 告诉浏览器页面是中文 -->
+<head>
+  <!-- head 放"说明和样式"，不直接显示在页面上 -->
+  <meta charset="UTF-8">
+  <!-- 字符编码 UTF-8，不写中文会乱码 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 手机打开时按屏幕宽度显示 -->
+  <title>流浪动物领养智能助手</title>
+  <!-- 浏览器标签页上的标题 -->
+  <style>
+    /* style 里是 CSS：管"长什么样"（颜色、大小、位置） */
+    body { margin: 0; font-family: "Microsoft YaHei", sans-serif; background: #f2f5f8; }
+    /* body 页面主体：去默认边距、微软雅黑、浅灰蓝背景 */
+    .box { max-width: 720px; margin: 0 auto; padding: 16px; }
+    /* .box 中间容器：最宽 720 像素、水平居中、内边距 16 像素 */
+    h1 { font-size: 20px; text-align: center; color: #2c3e50; }
+    /* 标题：20 像素、居中、深蓝灰 */
+    #messages { height: 460px; overflow-y: auto; background: #fff; border-radius: 12px; padding: 12px; border: 1px solid #dde3ea; }
+    /* #messages 聊天记录区：高 460、内容多了出滚动条、白底圆角细边框 */
+    .msg { margin: 8px 0; padding: 10px 14px; border-radius: 10px; max-width: 80%; white-space: pre-wrap; line-height: 1.6; }
+    /* .msg 每条消息气泡：圆角、最宽 80%、pre-wrap 保留换行、行高 1.6 */
+    .user { background: #d6e9ff; margin-left: auto; }
+    /* .user 用户消息：浅蓝底、margin-left:auto 推到右边 */
+    .bot { background: #eef2f5; margin-right: auto; }
+    /* .bot 助手消息：浅灰底、靠左 */
+    .steps { font-size: 12px; color: #7f8c8d; margin-top: 6px; }
+    /* .steps "调用了哪些工具"的小字：12 像素、灰色 */
+    .row { display: flex; gap: 8px; margin-top: 12px; }
+    /* .row 输入行：flex 让输入框和按钮横着排、间隔 8 像素 */
+    #question { flex: 1; padding: 10px; font-size: 15px; border: 1px solid #cfd8e3; border-radius: 8px; }
+    /* #question 输入框：flex:1 占满剩余宽度 */
+    button { padding: 10px 20px; font-size: 15px; background: #2f7cf6; color: #fff; border: none; border-radius: 8px; cursor: pointer; }
+    /* 按钮：蓝底白字、无边框、圆角、鼠标变小手 */
+    button:disabled { background: #9db8e8; cursor: not-allowed; }
+    /* 按钮被禁用时（等回答中）：变淡蓝、鼠标显示禁止 */
+.quickRow { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .quick { background: #e8f0fe; color: #2f7cf6; padding: 6px 12px; font-size: 13px; border-radius: 16px; }
+  </style>
+</head>
+<body>
+  <!-- body 里是网页"看得见的内容" -->
+  <div class="box">
+    <!-- 一个方块容器，套用 .box 样式 -->
+    <h1>🐾 流浪动物领养智能助手</h1>
+
+    <div id="messages">
+      <!-- id="messages" 聊天记录区，JavaScript 会往这里追加消息 -->
+      <div class="msg bot">你好！可以问我领养规则（比如"申请被驳回还能再申请吗"），也可以问平台上的宠物情况。</div>
+      <!-- 一条开场白：class="msg bot" = 助手一侧的消息 -->
+    </div>
+
+    <div class="row">
+      <input id="question" type="text" placeholder="输入你的问题，按回车或点发送">
+      <!-- 单行输入框，placeholder 是灰色提示文字 -->
+      <button id="sendBtn" onclick="ask()">发送</button>
+      <!-- 按钮：点击时调用 JavaScript 里的 ask() 函数 -->
+    </div>
+ <div class="quickRow">
+      <button class="quick" onclick="ask('申请被驳回还能再申请吗？')">驳回后还能再申请吗？</button>
+      <button class="quick" onclick="ask('平台上一共几只宠物？')">平台上有几只宠物？</button>
+      <button class="quick" onclick="ask('编号1的宠物是什么状态？')">编号1的宠物什么状态？</button>
+    </div>
+  </div>
+
+  <script>
+    // script 里是 JavaScript：管"干什么"（点按钮→发请求→显示回答），不是 Java
+    const messages = document.getElementById("messages");
+    // 找到 id="messages" 的 div，存进变量 messages
+    const input = document.getElementById("question");
+    // 找到输入框，存进变量 input
+    const sendBtn = document.getElementById("sendBtn");
+    // 找到发送按钮，存进变量 sendBtn
+
+    input.addEventListener("keydown", function (e) {
+      // 给输入框加"按键"监听：每按一个键都会进这个函数
+      if (e.key === "Enter") ask();
+      // 如果按的是回车键，就调用 ask() 发送
+    });
+
+    function addMsg(text, who, stepsText) {
+      // 自定义函数 addMsg：往聊天区加一条消息；who 是 "user" 或 "bot"
+      const div = document.createElement("div");
+      // 在内存里新建一个 div 元素
+      div.className = "msg " + who;
+      // 套样式类：msg + user 或 bot
+      div.textContent = text;
+      // 放入文字（textContent 按纯文本显示，不会当 HTML 执行，安全）
+      if (stepsText) {
+        // 如果传了"工具调用说明"
+        const s = document.createElement("div");
+        // 新建一个小 div
+        s.className = "steps";
+        // 套小字灰色样式
+        s.textContent = stepsText;
+        // 写入调用了哪个工具
+        div.appendChild(s);
+        // 把小 div 塞进消息气泡里
+      }
+      messages.appendChild(div);
+      // 把气泡追加到聊天记录区最下面
+      messages.scrollTop = messages.scrollHeight;
+      // 滚动条拉到底，最新消息看得见
+    }
+
+    async function ask(text) {
+      // async = 异步函数，里面可以用 await 等网络请求
+      const q = (text !== undefined ? text : input.value).trim();
+      // 取输入框文字，trim() 去掉前后空格
+      if (q === "") return;
+      // 空问题直接结束，不发请求
+      addMsg(q, "user");
+      // 用户问题显示在右边（蓝色气泡）
+      input.value = "";
+      // 清空输入框
+      sendBtn.disabled = true;
+      // 禁用发送按钮，防止连点发两次
+      addMsg("思考中…", "bot");
+      // 先占一条"思考中…"的助手消息
+      const thinking = messages.lastElementChild;
+      // 拿到刚才那条消息的 div，等会儿要删掉它
+
+      try {
+        // try 里放可能出错的代码
+        const resp = await fetch("/chat", {
+          // fetch = 浏览器发 HTTP 请求；"/chat" 是同网站下的路径
+          method: "POST",
+          // 方法 POST，和 FastAPI 的 @app.post("/chat") 对应
+          headers: { "Content-Type": "application/json" },
+          // 告诉后端：请求体是 JSON 格式
+          body: JSON.stringify({ question: q }),
+          // 请求体：把 {question: 问题} 转成 JSON 字符串
+        });
+        // await 等服务器返回后再往下走
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        // 状态码不是 200（比如 500）就抛错，跳到 catch
+        const data = await resp.json();
+        // 把返回的 JSON 解析成对象：{answer, steps}
+        let stepsText = "";
+        // 先准备工具调用说明文字（默认空）
+        if (data.steps && data.steps.length > 0) {
+          // 如果 steps 存在且不为空
+          stepsText = "🔧 调用了工具：" + data.steps.map(function (s) {
+            // map = 把每条调用记录变成一段文字
+            return s.tool + "(" + JSON.stringify(s.args) + ")";
+            // 例如 search_rules({"query":"..."})
+          }).join("；");
+          // 用中文分号把多次调用连起来
+        }
+        thinking.remove();
+        // 删掉"思考中…"那条消息
+        addMsg(data.answer, "bot", stepsText);
+        // 显示真正的回答，附带调用了什么工具
+      } catch (err) {
+        // 请求失败会进这里
+        thinking.remove();
+        // 删掉"思考中…"
+        addMsg("出错了：" + err.message + "（请确认后端服务还开着）", "bot");
+        // 显示错误提示
+      } finally {
+        // 不管成功失败都会执行
+        sendBtn.disabled = false;
+        // 恢复发送按钮
+        input.focus();
+        // 光标放回输入框，方便接着问
+      }
+    }
+  </script>
+</body>
+</html>

@@ -60,7 +60,7 @@ E:\develop\rag\
 ├─ rag_v1.py / rag_v2.py   RAG 检索版（v1 纯余弦 / v2 hybrid α=0.5）
 ├─ docs\                   3 篇共 6 块规则资料（领养申请、审核、防重复）
 ├─ extra_docs\             6 篇共 12 块同领域干扰资料（喂养、捐赠、寻主、论坛、私聊收藏、系统管理）
-├─ static\                 本机的 swagger-ui.css / swagger-ui-bundle.js（给 /docs 用）
+├─ static\                 聊天网页 chat.html + 本机 swagger-ui 文件（给 /docs 用）
 ├─ eval_*.py, hybrid_demo.py, query_rewrite_demo.py, multi_query_demo.py
 │                          评测与实验脚本（含各自 *_result.txt 结果）
 ├─ README.md               本文件
@@ -96,6 +96,7 @@ E:\develop\rag\
    ```
    → Execute。
 
+6. **网页聊天界面**：浏览器打开 **http://127.0.0.1:8000/**，输入问题或点快捷提问按钮即可对话（页面在 `static/chat.html`，回答下方显示调用了哪些工具）。
 命令行直接测 Agent（不经过 API）：
 
 ```
@@ -109,7 +110,7 @@ python agent_v3.py
 | GET | `/health` | `{"status": "ok"}` |
 | POST | `/chat` | 请求 `{"question": "..."}`；响应 `{"answer": "...", "steps": [...]}` |
 | GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
-
+| GET | `/` | 网页聊天界面 `static/chat.html`（不在自动文档中显示） |
 ## 三个工具
 
 | 工具 | 参数 | 实际动作 |
@@ -150,3 +151,4 @@ python agent_v3.py
 ## 版本记录
 
 - 2026-12-23：首次提交（RAG 评测 + Agent 三工具 + FastAPI 服务）
+- 2026-12-24：新增网页聊天界面 `static/chat.html`（`GET /`），支持输入框 + 快捷提问按钮，前端调用 `POST /chat` 并展示工具调用轨迹

@@ -6,7 +6,7 @@
 # 绝不打印密钥
 
 import pathlib
-
+from fastapi.responses import FileResponse
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
@@ -52,3 +52,10 @@ def health():
 def chat(req: ChatRequest):
     """核心接口：收问题 → 让 Agent 跑（可能调多个工具）→ 返回回答 + 调用轨迹"""
     return ask_agent(req.question)
+
+
+@app.get("/", include_in_schema=False)
+def chat_page():
+    """浏览器打开 http://127.0.0.1:8000/ 时，返回 static/chat.html 这个网页"""
+    return FileResponse(str(STATIC_DIR / "chat.html"))
+
