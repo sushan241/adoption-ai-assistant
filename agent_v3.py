@@ -195,6 +195,76 @@ def ask_agent(question, history=None, max_rounds=6):
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     return {"answer": "（超过最大轮数，停下）", "steps": steps}
 
+
+def stream_chat(messages):
+    """流式版 chat：DeepSeek 每来一片就 yield 一片（核心就多了 stream: True 和逐行读）"""
+    body = {
+        "model": "deepseek-chat", "messages": messages,
+        "tools": TOOLS, "tool_choice": "auto", "temperature": 0,
+        "stream": True,          # ★ 关键：要求流式，DeepSeek 才"到一点发一点"
+    }
+    req = urllib.request.Request(                                  # 构造 HTTP 请求
+        DEEPSEEK_URL,                                              # 接口地址
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"), # 请求体转成字节
+        headers={"Content-Type": "application/json",               # 请求体是 JSON
+                 "Authorization": "Bearer " + DEEPSEEK_KEY})       # 带上 key
+    with urllib.request.urlopen(req, timeout=60) as resp:          # 发请求
+        for raw in resp:                                           # 一行一行地读（流式必须逐行）
+            line = raw.decode("utf-8").strip()                     # 字节→字符串，去空白
+            if not line.startswith("data: "):                      # 只要 data: 开头的行
+                continue                                           # 空行等直接跳过
+            payload = line[6:]                                     # 去掉 "data: "
+            if payload == "[DONE]":                                # 结束标记
+                break                                              # 停止读取
+            yield json.loads(payload)                              # 把这一片 JSON 交给调用者
+
+def ask_agent_stream(question, history=None, max_rounds=6):
+    """流式版 ask_agent：边跑边 yield 三种事件
+      {"type": "token", "text": "..."}                        模型说出的几个字
+      {"type": "step", "round": 1, "tool": "...", "args": {}}  调用了某个工具
+      {"type": "done", "answer": "完整回答", "steps": [...]}   全部结束
+    """
+    steps = []                                    # 记录调过哪些工具（和旧版一样）
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]   # 系统提示
+    if history:                                   # 多轮：有历史就拼进来
+        messages.extend(history)                  # extend = 把列表里的元素逐个追加
+    messages.append({"role": "user", "content": question})      # 本次问题
+    for round_no in range(1, max_rounds + 1):     # 最多跑几趟
+        content = ""                              # 这一趟的文字（一片片拼）
+        tool_calls = {}                           # 这一趟的工具调用：{序号: {"id","name","arguments"}}
+        for chunk in stream_chat(messages):       # 逐片读取这一趟
+            delta = chunk["choices"][0]["delta"]  # delta = 这一片新增的内容
+            if delta.get("content"):              # 如果是文字
+                content += delta["content"]       # 拼进完整文字
+                yield {"type": "token", "text": delta["content"]}   # 立刻转发给前端
+            for tc in delta.get("tool_calls") or []:   # 如果是工具调用碎片（可能多个）
+                slot = tool_calls.setdefault(tc["index"], {"id": "", "name": "", "arguments": ""})
+                # setdefault：该序号第一次出现就建空槽，之后都拿到同一个槽
+                if tc.get("id"):                  # 第一片带 id
+                    slot["id"] = tc["id"]         # 记下（调用和回传结果要靠它配对）
+                fn = tc.get("function") or {}     # 碎片里的 function 部分
+                if fn.get("name"):                # 工具名一般第一片就给全
+                    slot["name"] += fn["name"]    # 拼上
+                if fn.get("arguments"):           # 参数是分片给的
+                    slot["arguments"] += fn["arguments"]   # 一片片拼成完整 JSON 字符串
+        if not tool_calls:                        # 这一趟没有工具调用 → 是最终回答
+            yield {"type": "done", "answer": content, "steps": steps}   # 发结束事件
+            return                                # 函数结束
+        calls = [tool_calls[i] for i in sorted(tool_calls)]   # 按序号排好，取出所有调用
+        messages.append({                         # 把这趟"模型要调工具"记进对话（下一趟要带上）
+            "role": "assistant", "content": None, # 模型没说话，只有工具调用
+            "tool_calls": [{"id": c["id"], "type": "function",
+                            "function": {"name": c["name"], "arguments": c["arguments"]}}
+                           for c in calls],
+        })
+        for c in calls:                           # 逐个执行工具
+            args, result = safe_call_tool(c["name"], c["arguments"])   # 复用原有的安全调用
+            steps.append({"round": round_no, "tool": c["name"], "args": args})  # 记轨迹
+            yield {"type": "step", "round": round_no, "tool": c["name"], "args": args}  # 通知前端
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+            # 把工具结果塞回对话
+    yield {"type": "done", "answer": "（超过最大轮数，停下）", "steps": steps}  # 跑满轮数兜底
+
 def run(question, max_rounds=6):
     """命令行演示版：把过程打印出来"""
     print("=" * 60)

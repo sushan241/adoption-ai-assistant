@@ -6,13 +6,14 @@
 # 绝不打印密钥
 
 import pathlib
-from fastapi.responses import FileResponse
+import json
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from agent_v3 import ask_agent     # agent_v3 里的 if __name__ == "__main__" 保证 import 时不跑测试
+from agent_v3 import ask_agent, ask_agent_stream     # agent_v3 里的 if __name__ == "__main__" 保证 import 时不跑测试
 
 # docs_url=None：不用 FastAPI 默认的 /docs（它的 JS/CSS 从外网 CDN 加载，国内可能打不开导致白屏）
 app = FastAPI(title="流浪动物领养智能助手", version="0.1", docs_url=None)
@@ -57,4 +58,15 @@ def chat(req: ChatRequest):
 def chat_page():
     """浏览器打开 http://127.0.0.1:8000/ 时，返回 static/chat.html 这个网页"""
     return FileResponse(str(STATIC_DIR / "chat.html"))
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest):
+    """流式接口：回答边生成边发出去（SSE 格式：每条消息是 data: {...} 加两个换行）"""
+    def event_gen():
+        # 这是一个"生成器"：循环 ask_agent_stream 吐出的事件，来一个包一个发一个
+        for ev in ask_agent_stream(req.question, req.history):
+            # json.dumps 把事件字典转成 JSON 字符串；\n\n 是 SSE 规定的"一条消息结束"
+            yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+    # StreamingResponse = 边拿边发的响应；media_type 告诉浏览器这是 SSE 流
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 

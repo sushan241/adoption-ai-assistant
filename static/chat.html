@@ -104,19 +104,19 @@
       messages.appendChild(div);
       // 把气泡追加到聊天记录区最下面
       messages.scrollTop = messages.scrollHeight;
+      return div;
       // 滚动条拉到底，最新消息看得见
     }
 
     async function ask(text) {
       // async = 异步函数，里面可以用 await 等网络请求
       const q = (text !== undefined ? text : input.value).trim();
-      // 取输入框文字，trim() 去掉前后空格
+      // 取输入框文字（快捷按钮会传 text 进来），trim() 去掉前后空格
       if (q === "") return;
       // 空问题直接结束，不发请求
       addMsg(q, "user");
       // 用户问题显示在右边（蓝色气泡）
       input.value = "";
-      // 清空输入框
       sendBtn.disabled = true;
       // 禁用发送按钮，防止连点发两次
       addMsg("思考中…", "bot");
@@ -125,44 +125,91 @@
       // 拿到刚才那条消息的 div，等会儿要删掉它
 
       try {
-        // try 里放可能出错的代码
-        const resp = await fetch("/chat", {
-          // fetch = 浏览器发 HTTP 请求；"/chat" 是同网站下的路径
+        const resp = await fetch("/chat/stream", {
+          // ★ 改：发给流式接口 /chat/stream
           method: "POST",
-          // 方法 POST，和 FastAPI 的 @app.post("/chat") 对应
+          // 方法 POST，和 FastAPI 的 @app.post("/chat/stream") 对应
           headers: { "Content-Type": "application/json" },
           // 告诉后端：请求体是 JSON 格式
           body: JSON.stringify({ question: q, history: history }),
-          // 请求体：把 {question: 问题} 转成 JSON 字符串
+          // 请求体：问题和历史转成 JSON 字符串
         });
-        // await 等服务器返回后再往下走
         if (!resp.ok) throw new Error("HTTP " + resp.status);
-        // 状态码不是 200（比如 500）就抛错，跳到 catch
-        const data = await resp.json();
-        // 把返回的 JSON 解析成对象：{answer, steps}
+        // 状态码不是 200 就抛错，跳到 catch
+        const reader = resp.body.getReader();
+        // ★ 新：getReader() 拿到读流的"勺子"，可以一口一口读
+        const decoder = new TextDecoder();
+        // 把收到的字节解码成文字（中文是多字节，必须用 TextDecoder）
+        thinking.remove();
+        // 删掉"思考中…"，准备边收边画
+        const botDiv = addMsg("", "bot");
+        // 建一条空的助手气泡，拿到它的 div，之后不停往里加字
+        const textDiv = document.createElement("div");
+        // 气泡里的"文字区"（单独一个 div，方便只改它不破坏工具说明）
+        botDiv.appendChild(textDiv);
+        // 挂进气泡
+        const stepsDiv = document.createElement("div");
+        // 气泡里的"工具调用说明区"
+        stepsDiv.className = "steps";
+        stepsDiv.style.display = "none";
+        // 样式套 .steps 小字灰色，先藏起来，有待工具调用才显示
+        botDiv.appendChild(stepsDiv);
+        let buffer = "";
+        // buffer：攒着还没凑成"完整一条事件"的文字
+        let answer = "";
+        // answer：拼出完整回答，最后要存进 history
         let stepsText = "";
-        // 先准备工具调用说明文字（默认空）
-        if (data.steps && data.steps.length > 0) {
-          // 如果 steps 存在且不为空
-          stepsText = "🔧 调用了工具：" + data.steps.map(function (s) {
-            // map = 把每条调用记录变成一段文字
-            return s.tool + "(" + JSON.stringify(s.args) + ")";
-            // 例如 search_rules({"query":"..."})
-          }).join("；");
-          // 用中文分号把多次调用连起来
+        // stepsText：工具调用说明的文字
+
+        while (true) {
+          const { done, value } = await reader.read();
+          // 等下一口数据；done 为 true 表示流结束了
+          if (done) break;
+          // 流结束就跳出循环
+          buffer += decoder.decode(value, { stream: true });
+          // 字节→文字，追加到 buffer；stream:true 表示"半截字先留着"
+          const parts = buffer.split("\n\n");
+          // SSE 每条消息以 \n\n 结尾，按它切开
+          buffer = parts.pop();
+          // 最后一段可能不完整，放回 buffer 等下次拼
+          for (const part of parts) {
+            // 逐个处理已经完整的事件
+            if (!part.startsWith("data: ")) continue;
+            // 不是 data 行就跳过
+            const ev = JSON.parse(part.slice(6));
+            // 去掉 "data: "，JSON 字符串 → 对象
+            if (ev.type === "token") {
+              answer += ev.text;
+              // 拼上这几个字
+              textDiv.textContent = answer;
+              // 把最新文字画到气泡里（textContent 是纯文本，安全）
+              messages.scrollTop = messages.scrollHeight;
+              // 滚动条拉到底
+            } else if (ev.type === "step") {
+              if (stepsText) stepsText += "；";
+              // 多个工具用分号隔开
+              stepsText += "🔧 " + ev.tool + "(" + JSON.stringify(ev.args) + ")";
+              // 记下这次调用的工具名和参数
+              stepsDiv.textContent = stepsText;
+              // 画出来
+              stepsDiv.style.display = "block";
+              // 显示工具区
+            } else if (ev.type === "done") {
+              answer = ev.answer;
+              // 以结束事件里的完整回答为准
+              textDiv.textContent = answer;
+              // 画最终文字
+              history.push({ role: "user", content: q });
+              // 把这一轮用户问题记进 history
+              history.push({ role: "assistant", content: answer });
+              // 把回答也记进 history，下一问会自动带上
+            }
+          }
         }
-        thinking.remove();
-        // 删掉"思考中…"那条消息
-        addMsg(data.answer, "bot", stepsText);
-        history.push({ role: "user", content: q });
-        // 把这一轮用户的问题记到 history 末尾
-        history.push({ role: "assistant", content: data.answer });
-        // 把助手的回答也记到 history 末尾，下一问会自动带上这两条
-        // 显示真正的回答，附带调用了什么工具
       } catch (err) {
-        // 请求失败会进这里
+        // 请求失败或中途断开会进这里
         thinking.remove();
-        // 删掉"思考中…"
+        // 删掉"思考中…"（已删过也没事）
         addMsg("出错了：" + err.message + "（请确认后端服务还开着）", "bot");
         // 显示错误提示
       } finally {
@@ -170,9 +217,11 @@
         sendBtn.disabled = false;
         // 恢复发送按钮
         input.focus();
-        // 光标放回输入框，方便接着问
+        // 光标放回输入框
       }
     }
+
+    
   </script>
 </body>
 </html>

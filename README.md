@@ -16,12 +16,13 @@
 
 ```
               浏览器 / 调用方
-                   │  POST /chat  {"question": "..."}
+                   │  POST /chat 或 /chat/stream（SSE 流式）
                    ▼
         ┌─────────────────────┐
         │  FastAPI (uvicorn)  │   assistant_api.py   :8000
         │  GET /health        │   自动文档 /docs（静态 swagger-ui，本机加载）
         │  POST /chat         │
+        │  POST /chat/stream  │   SSE：token / step / done 事件
         └─────────┬───────────┘
                   ▼
         ┌─────────────────────┐
@@ -54,7 +55,8 @@
 
 ```
 E:\develop\rag\
-├─ assistant_api.py        FastAPI 接口（/health、/chat、/docs）
+├─ assistant_api.py        FastAPI 接口（/health、/chat、/chat/stream、/docs）
+├─ test_stream.py          单独验证 DeepSeek 流式返回（打印每片文字和时间戳）
 ├─ agent_v3.py             Agent 核心（3 个工具 + 多步循环 + safe_call_tool 错误处理）
 ├─ agent_v1.py / agent_v2.py  教学用：单工具 / 双工具版
 ├─ rag_v1.py / rag_v2.py   RAG 检索版（v1 纯余弦 / v2 hybrid α=0.5）
@@ -96,7 +98,7 @@ E:\develop\rag\
    ```
    → Execute。
 
-6. **网页聊天界面**：浏览器打开 **http://127.0.0.1:8000/**，输入问题或点快捷提问按钮即可对话（页面在 `static/chat.html`，回答下方显示调用了哪些工具）。
+6. **网页聊天界面**：浏览器打开 **http://127.0.0.1:8000/**，输入问题或点快捷提问按钮即可对话（页面在 `static/chat.html`，回答**流式逐字显示**，下方显示调用了哪些工具）。
 命令行直接测 Agent（不经过 API）：
 
 ```
@@ -109,6 +111,7 @@ python agent_v3.py
 |---|---|---|
 | GET | `/health` | `{"status": "ok"}` |
 | POST | `/chat` | 请求 `{"question": "...", "history": [...]}`（history 可选：之前的对话数组）；响应 `{"answer": "...", "steps": [...]}` |
+| POST | `/chat/stream` | 同上请求体，返回 SSE 流（`text/event-stream`）：每条 `data: {...}` + 空行，事件 `type` 为 `token`（几个字）/ `step`（调用了工具）/ `done`（完整 answer + steps） |
 | GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
 | GET | `/` | 网页聊天界面 `static/chat.html`（不在自动文档中显示） |
 
@@ -138,11 +141,13 @@ python agent_v3.py
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
+- **流式无断线重连/无 error 事件**：SSE 中途断开时前端只显示已收到的部分文字，该轮不会写入 history；工具轮等待期间前端没有进度提示。
 - **评测集小**：20 题、单资料库。
 - **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
 
 ## 后续可以做的
 
+- 流式升级：断线重连（`id:` + `Last-Event-ID`）、error 事件、工具轮进度事件；经 nginx 部署时关闭代理缓冲
 - 多轮对话升级：history 改存后端（按 `session_id`）+ 滑动窗口/摘要 + 保留工具调用记录
 - 接口超时 + 指数退避重试；embedding 结果缓存
 - 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
@@ -154,3 +159,4 @@ python agent_v3.py
 - 2026-12-23：首次提交（RAG 评测 + Agent 三工具 + FastAPI 服务）
 - 2026-12-24：新增网页聊天界面 `static/chat.html`（`GET /`），支持输入框 + 快捷提问按钮，前端调用 `POST /chat` 并展示工具调用轨迹
 - 2026-12-24：支持多轮对话记忆（前端保存 history，`/chat` 增加可选 `history` 字段，`ask_agent(question, history)` 把历史拼进 messages）
+- 2026-12-25：支持流式输出 SSE（DeepSeek `stream: True`；`agent_v3.py` 新增 `stream_chat()` / `ask_agent_stream()` 拼接 tool_calls 分片；新增 `POST /chat/stream`；网页改为 `getReader()` 边收边画、逐字显示）
