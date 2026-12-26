@@ -1,7 +1,8 @@
+
 # assistant_api.py
 # 2026-12-22 作用：工程化第 1 步——用 FastAPI 把 Agent（agent_v3）包成一个 HTTP 接口
 #   启动：python -m uvicorn assistant_api:app --app-dir E:/develop/rag --host 127.0.0.1 --port 8000
-#   调用：POST http://127.0.0.1:8000/chat   请求体 {"question": "你的问题"}
+#   调用：POST http://127.0.0.1:8000/chat   请求体 {"question": "你的问题", "session_id": "..."}
 #   返回：{"answer": "最终回答", "steps": [{"round": 1, "tool": "search_rules", "args": {...}}]}
 # 绝不打印密钥
 
@@ -34,9 +35,14 @@ def custom_docs():
     )
 
 
+SESSIONS = {}      # 服务端对话历史：{"会话编号": [{"role": "user", "content": "..."}, ...]}
+MAX_HISTORY = 10   # 滑动窗口：每个会话最多保留最近 10 条消息（= 5 轮问答）
+
+
 class ChatRequest(BaseModel):
     question: str                  # 请求体：{"question": "..."}
-    history: list = []             # 可选：之前的对话 [{"role":"user","content":"..."}, ...]；不传就是空列表
+    session_id: str = "default"    # 会话编号：浏览器传来的标识；老请求不传就用 "default"
+
 
 class ChatResponse(BaseModel):
     answer: str
@@ -49,24 +55,38 @@ def health():
     return {"status": "ok"}
 
 
+def save_history(session_id, question, answer):
+    """把这一轮问答存进服务端历史，只保留最近 MAX_HISTORY 条（滑动窗口）"""
+    history = SESSIONS.get(session_id, [])                     # 取出这个会话的旧历史，没有就是 []
+    history.append({"role": "user", "content": question})     # 追加这一轮的用户问题
+    history.append({"role": "assistant", "content": answer})  # 追加这一轮的助手回答
+    SESSIONS[session_id] = history[-MAX_HISTORY:]              # 切片取最后 10 条，存回字典
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
-    """核心接口：收问题 → 让 Agent 跑（可能调多个工具）→ 返回回答 + 调用轨迹"""
-    return ask_agent(req.question, req.history)
+    """核心接口：取历史 → 让 Agent 跑 → 存历史 → 返回回答 + 调用轨迹"""
+    history = SESSIONS.get(req.session_id, [])                     # 取这个会话之前的对话
+    result = ask_agent(req.question, history)                      # 带上历史去问 Agent
+    save_history(req.session_id, req.question, result["answer"])   # 存回服务端
+    return result
+
 
 @app.get("/", include_in_schema=False)
 def chat_page():
     """浏览器打开 http://127.0.0.1:8000/ 时，返回 static/chat.html 这个网页"""
     return FileResponse(str(STATIC_DIR / "chat.html"))
 
+
 @app.post("/chat/stream")
 def chat_stream(req: ChatRequest):
     """流式接口：回答边生成边发出去（SSE 格式：每条消息是 data: {...} 加两个换行）"""
     def event_gen():
-        # 这是一个"生成器"：循环 ask_agent_stream 吐出的事件，来一个包一个发一个
-        for ev in ask_agent_stream(req.question, req.history):
-            # json.dumps 把事件字典转成 JSON 字符串；\n\n 是 SSE 规定的"一条消息结束"
+        history = SESSIONS.get(req.session_id, [])              # 取这个会话之前的对话
+        answer = ""                                             # 等 done 事件来了再填完整回答
+        for ev in ask_agent_stream(req.question, history):      # 逐条事件产生
+            if ev["type"] == "done":                            # 是结束事件
+                answer = ev["answer"]                           # 记下完整回答
             yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
-    # StreamingResponse = 边拿边发的响应；media_type 告诉浏览器这是 SSE 流
+        save_history(req.session_id, req.question, answer)      # 流发完，把这一轮存进历史
     return StreamingResponse(event_gen(), media_type="text/event-stream")
-

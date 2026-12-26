@@ -73,7 +73,16 @@
     const input = document.getElementById("question");
     // 找到输入框，存进变量 input
     const sendBtn = document.getElementById("sendBtn");
-    const history = [];
+  
+    let sessionId = localStorage.getItem("session_id");
+    // 从浏览器本地存储取"会话编号"：F5 刷新后还在
+    if (!sessionId) {
+      // 第一次打开取到的是 null，就生成一个随机编号
+      sessionId = crypto.randomUUID();
+      // 生成类似 "3f2a8c..." 的随机唯一字符串
+      localStorage.setItem("session_id", sessionId);
+      // 存进本地存储，刷新后还能取到同一个
+    }
     // 找到发送按钮，存进变量 sendBtn
 
     input.addEventListener("keydown", function (e) {
@@ -131,8 +140,8 @@
           // 方法 POST，和 FastAPI 的 @app.post("/chat/stream") 对应
           headers: { "Content-Type": "application/json" },
           // 告诉后端：请求体是 JSON 格式
-          body: JSON.stringify({ question: q, history: history }),
-          // 请求体：问题和历史转成 JSON 字符串
+           body: JSON.stringify({ question: q, session_id: sessionId }),
+          // 请求体：问题和会话编号转成 JSON 字符串
         });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         // 状态码不是 200 就抛错，跳到 catch
@@ -157,7 +166,7 @@
         let buffer = "";
         // buffer：攒着还没凑成"完整一条事件"的文字
         let answer = "";
-        // answer：拼出完整回答，最后要存进 history
+        // answer：拼出完整回答，边收边画到气泡里
         let stepsText = "";
         // stepsText：工具调用说明的文字
 
@@ -199,10 +208,7 @@
               // 以结束事件里的完整回答为准
               textDiv.textContent = answer;
               // 画最终文字
-              history.push({ role: "user", content: q });
-              // 把这一轮用户问题记进 history
-              history.push({ role: "assistant", content: answer });
-              // 把回答也记进 history，下一问会自动带上
+             // 历史已经由后端存进 SESSIONS，前端不用再管
             }
           }
         }
