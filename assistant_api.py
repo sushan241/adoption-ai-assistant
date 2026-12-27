@@ -8,6 +8,8 @@
 
 import pathlib
 import json
+import logging                                       # 新增：Python 自带的日志模块
+import time                                          # 新增：用来取当前时间
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -84,9 +86,31 @@ def chat_stream(req: ChatRequest):
     def event_gen():
         history = SESSIONS.get(req.session_id, [])              # 取这个会话之前的对话
         answer = ""                                             # 等 done 事件来了再填完整回答
-        for ev in ask_agent_stream(req.question, history):      # 逐条事件产生
-            if ev["type"] == "done":                            # 是结束事件
-                answer = ev["answer"]                           # 记下完整回答
-            yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
-        save_history(req.session_id, req.question, answer)      # 流发完，把这一轮存进历史
+        finished = False                                        # 标记：完整回答是不是已经拿到了
+        try:
+            for ev in ask_agent_stream(req.question, history):  # 逐条事件产生
+                if ev["type"] == "done":                        # 是结束事件
+                    answer = ev["answer"]                       # 记下完整回答
+                    finished = True                             # 标记：这一轮完整结束了
+                yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+       
+        except Exception as e:                                  # 中途出错了（比如 DeepSeek 断线）
+            if isinstance(e, TimeoutError):                     # 第 1 个判断：超时（TimeoutError 是 OSError 的子类，必须先判）
+                code = "timeout"                                # 错误码：超时
+            elif isinstance(e, (ConnectionError, OSError)):     # 第 2 个判断：连接断了/网络类错误（urllib 的 URLError 也是 OSError）
+                code = "upstream_disconnect"                    # 错误码：上游连接断开
+            else:                                               # 其他没预料到的错误
+                code = "internal"                               # 错误码：内部错误
+            logging.error(json.dumps({
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),   # 时间：出错的时刻
+                "level": "ERROR",                             # 级别：出错
+                "code": code,                                 # 错误码：哪种错（timeout / upstream_disconnect / internal）
+                "session_id": req.session_id,                 # 会话编号：是哪个用户在聊
+                "message": str(e),                            # 具体错误内容（写的是错误信息，不是用户的问题，保护隐私）
+            }, ensure_ascii=False))                           # ensure_ascii=False：中文原样输出，不变成 \uXXXX
+            err = {"type": "error", "code": code, "message": "服务出错：" + str(e)}  # 造 error 事件，多了 code 字段
+
+            yield "data: " + json.dumps(err, ensure_ascii=False) + "\n\n"          # 通过流发给前端
+        if finished:                                            # 只有完整拿到回答，才存历史
+            save_history(req.session_id, req.question, answer)  # 存回服务端历史
     return StreamingResponse(event_gen(), media_type="text/event-stream")

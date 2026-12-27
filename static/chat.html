@@ -117,14 +117,15 @@
       // 滚动条拉到底，最新消息看得见
     }
 
-    async function ask(text) {
+    async function ask(text, isRetry) {
       // async = 异步函数，里面可以用 await 等网络请求
+      // isRetry（新增）：传 true 表示这是"重试"，不再重复显示用户气泡
       const q = (text !== undefined ? text : input.value).trim();
       // 取输入框文字（快捷按钮会传 text 进来），trim() 去掉前后空格
       if (q === "") return;
       // 空问题直接结束，不发请求
-      addMsg(q, "user");
-      // 用户问题显示在右边（蓝色气泡）
+      if (!isRetry) addMsg(q, "user");
+      // 首次发送才显示用户气泡；重试时用户气泡已经有了，不重复加
       input.value = "";
       sendBtn.disabled = true;
       // 禁用发送按钮，防止连点发两次
@@ -203,14 +204,42 @@
               // 画出来
               stepsDiv.style.display = "block";
               // 显示工具区
-            } else if (ev.type === "done") {
+             } else if (ev.type === "done") {
               answer = ev.answer;
               // 以结束事件里的完整回答为准
               textDiv.textContent = answer;
               // 画最终文字
              // 历史已经由后端存进 SESSIONS，前端不用再管
+           
+            } else if (ev.type === "error") {
+              // 后端发来的 error 事件
+              const errDiv = document.createElement("div");
+              // 新建一个小 div
+              errDiv.style.color = "#c0392b";
+              // 红色字（行内样式）
+              errDiv.textContent = "⚠️ " + ev.message;
+              // 写入错误信息（textContent 纯文本，安全）
+              botDiv.appendChild(errDiv);
+              // 塞进当前助手气泡（已收到的文字保留在原处）
+              const retryBtn = document.createElement("button");
+              // 新增：重试按钮（用 createElement 新建，不会像表单按钮那样刷新页面）
+              retryBtn.className = "quick";
+              // 套用现成的 .quick 小按钮样式（浅蓝胶囊）
+              retryBtn.style.marginTop = "8px";
+              // 和上面的红字隔开一点
+              retryBtn.textContent = "🔄 重试";
+              // 按钮上的字
+              retryBtn.onclick = function () {
+                // 点按钮时执行这个函数
+                botDiv.remove();
+                // 删掉这个失败的气泡（半截答案 + 红字一起消失）
+                ask(q, true);
+                // 用同一个问题重发；true = 这是重试，别再显示一遍用户气泡
+              };
+              botDiv.appendChild(retryBtn);
+              // 把按钮放进气泡里
             }
-          }
+      }
         }
       } catch (err) {
         // 请求失败或中途断开会进这里

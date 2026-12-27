@@ -22,7 +22,7 @@
         │  FastAPI (uvicorn)  │   assistant_api.py   :8000
         │  GET /health        │   自动文档 /docs（静态 swagger-ui，本机加载）
         │  POST /chat         │
-        │  POST /chat/stream  │   SSE：token / step / done 事件
+        │  POST /chat/stream  │   SSE：token / step / done / error 事件
         │  SESSIONS 会话历史   │   {session_id: 最近 10 条消息}（滑动窗口，内存字典）
         └─────────┬───────────┘
                   ▼
@@ -112,7 +112,7 @@ python agent_v3.py
 |---|---|---|
 | GET | `/health` | `{"status": "ok"}` |
 | POST | `/chat` | 请求 `{"question": "...", "session_id": "..."}`（`session_id` 可选，不传按 `"default"`）；后端从 `SESSIONS` 取该会话历史、答完写回并只保留最近 10 条；响应 `{"answer": "...", "steps": [...]}` |
-| POST | `/chat/stream` | 同上请求体，返回 SSE 流（`text/event-stream`）：每条 `data: {...}` + 空行，事件 `type` 为 `token`（几个字）/ `step`（调用了工具）/ `done`（完整 answer + steps）；流发完后才写回历史 |
+| POST | `/chat/stream` | 同上请求体，返回 SSE 流（`text/event-stream`）：每条 `data: {...}` + 空行，事件 `type` 为 `token`（几个字）/ `step`（调用了工具）/ `done`（完整 answer + steps）/ `error`（`code` + `message`，流中途出错时发，轮次不写历史）；流发完后才写回历史 |
 | GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
 | GET | `/` | 网页聊天界面 `static/chat.html`（不在自动文档中显示） |
 
@@ -142,13 +142,13 @@ python agent_v3.py
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
-- **流式无断线重连/无 error 事件**：SSE 中途断开时前端只显示已收到的部分文字，该轮不会写入 history；工具轮等待期间前端没有进度提示。
+- **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。但还没有 `id:` + `Last-Event-ID` 断点续传，工具轮等待期间前端也没有进度提示。
 - **评测集小**：20 题、单资料库。
 - **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
 
 ## 后续可以做的
 
-- 流式升级：断线重连（`id:` + `Last-Event-ID`）、error 事件、工具轮进度事件；经 nginx 部署时关闭代理缓冲
+- 流式升级：断线重连（`id:` + `Last-Event-ID`）、工具轮进度事件；经 nginx 部署时关闭代理缓冲
 - 多轮对话升级：`SESSIONS` 改存 Redis/数据库 + 过期清理；`session_id` 改后端 HttpOnly Cookie；滑动窗口改按 token 或旧对话摘要压缩 + 保留工具调用记录
 - 接口超时 + 指数退避重试；embedding 结果缓存
 - 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
@@ -162,3 +162,4 @@ python agent_v3.py
 - 2026-12-24：支持多轮对话记忆（前端保存 history，`/chat` 增加可选 `history` 字段，`ask_agent(question, history)` 把历史拼进 messages）
 - 2026-12-25：支持流式输出 SSE（DeepSeek `stream: True`；`agent_v3.py` 新增 `stream_chat()` / `ask_agent_stream()` 拼接 tool_calls 分片；新增 `POST /chat/stream`；网页改为 `getReader()` 边收边画、逐字显示）
 - 2026-12-26：对话历史挪到服务端（`SESSIONS` 按 `session_id` 存 + `MAX_HISTORY = 10` 滑动窗口 + `save_history()`；前端 `localStorage` 记住 `session_id`、不再上传 history；刷新页面后仍能接上“它”指谁）
+- 2026-12-27：流式断线处理——`/chat/stream` 捕获异常发 `error` 事件（`code`: `timeout`/`upstream_disconnect`/`internal`）+ 失败轮不存历史 + 写一行 JSON 结构化日志；`chat.html` 识别 `error` 事件、在同气泡显示红字并可点“🔄 重试”重发（不重复用户气泡）
