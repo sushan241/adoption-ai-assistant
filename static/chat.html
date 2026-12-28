@@ -117,7 +117,34 @@
       // 滚动条拉到底，最新消息看得见
     }
 
-    async function ask(text, isRetry) {
+    function showError(botDiv, q, message) {
+      // 在助手气泡里画： try {红色错误文字 + 重试按钮（error 事件和网络异常共用这一份）
+      const errDiv = document.createElement("div");
+      // 新建一个小 div，专门放错误文字
+      errDiv.style.color = "#c0392b";
+      // 红色字（行内样式）
+      errDiv.textContent = "⚠️ " + message;
+      // 写入错误信息（textContent 纯文本，安全）
+      botDiv.appendChild(errDiv);
+      // 塞进当前助手气泡（已收到的半截文字保留在原处）
+      const retryBtn = document.createElement("button");
+      // 新建重试按钮（createElement 不会像表单按钮那样刷新页面）
+      retryBtn.className = "quick";
+      // 套用现成的 .quick 小按钮样式（浅蓝胶囊）
+      retryBtn.style.marginTop = "8px";
+      // 和上面的红字隔开一点
+      retryBtn.textContent = "🔄 重试";
+      // 按钮上的字
+      retryBtn.onclick = function () {
+        // 点按钮时执行这个函数
+        botDiv.remove();
+        // 删掉这个失败的气泡（半截答案 + 红字一起消失）
+        ask(q, true);
+        // 用同一个问题重发；true = 这是重试，别再显示一遍用户气泡
+      };
+      botDiv.appendChild(retryBtn);
+      // 把按钮放进气泡里
+    } async function ask(text, isRetry) {
       // async = 异步函数，里面可以用 await 等网络请求
       // isRetry（新增）：传 true 表示这是"重试"，不再重复显示用户气泡
       const q = (text !== undefined ? text : input.value).trim();
@@ -134,6 +161,11 @@
       const thinking = messages.lastElementChild;
       // 拿到刚才那条消息的 div，等会儿要删掉它
 
+     
+      let botDiv = null;
+      // botDiv：助手回答气泡的 div（先在 try 外面声明，这样 catch 里也能用）
+      let ended = false;
+      // ended：这一轮有没有"结局"（收到 done 或 error 才算有）
       try {
         const resp = await fetch("/chat/stream", {
           // ★ 改：发给流式接口 /chat/stream
@@ -152,7 +184,7 @@
         // 把收到的字节解码成文字（中文是多字节，必须用 TextDecoder）
         thinking.remove();
         // 删掉"思考中…"，准备边收边画
-        const botDiv = addMsg("", "bot");
+        botDiv = addMsg("", "bot");
         // 建一条空的助手气泡，拿到它的 div，之后不停往里加字
         const textDiv = document.createElement("div");
         // 气泡里的"文字区"（单独一个 div，方便只改它不破坏工具说明）
@@ -205,14 +237,17 @@
               stepsDiv.style.display = "block";
               // 显示工具区
              } else if (ev.type === "done") {
-              answer = ev.answer;
+             answer = ev.answer;
+              ended = true;
               // 以结束事件里的完整回答为准
               textDiv.textContent = answer;
               // 画最终文字
              // 历史已经由后端存进 SESSIONS，前端不用再管
            
             } else if (ev.type === "error") {
-              // 后端发来的 error 事件
+             // 后端发来的 error 事件（红字 + 重试按钮这段和 showError 画的一样）
+              ended = true;
+              // 后端已经发来 error = 有结局，循环结束后不再重复报"连接中断"
               const errDiv = document.createElement("div");
               // 新建一个小 div
               errDiv.style.color = "#c0392b";
@@ -241,11 +276,20 @@
             }
       }
         }
+      
+if (!ended) {
+        showError(botDiv, q, "连接中断，回答不完整，请重试");
+        // 流结束了却没收到 done 或 error = 半路被掐断（C 情况），给红字 + 重试
+      }
       } catch (err) {
+
         // 请求失败或中途断开会进这里
         thinking.remove();
         // 删掉"思考中…"（已删过也没事）
-        addMsg("出错了：" + err.message + "（请确认后端服务还开着）", "bot");
+        if (!botDiv) botDiv = addMsg("", "bot");
+        // 如果气泡还没建（例如 fetch 一开始就失败），先建一个空的助手气泡
+        if (!ended) showError(botDiv, q, "连接失败：" + err.message + "（请确认后端服务还开着）");
+        // 改用公共函数：红字 + 重试按钮（中途断线时已收到的半截字还留在原气泡里） ;
         // 显示错误提示
       } finally {
         // 不管成功失败都会执行

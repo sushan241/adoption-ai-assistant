@@ -142,7 +142,7 @@ python agent_v3.py
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
-- **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。但还没有 `id:` + `Last-Event-ID` 断点续传，工具轮等待期间前端也没有进度提示。
+- **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。前端也做了兜底：收到 `done` 或 `error` 才算本轮“有结局”，流被静默截断（没收到 `done`）会提示“连接中断，回答不完整”；`fetch` / `reader.read()` 抛错（后端没开、连接断开）也统一走 `showError()` 红字 + 重试按钮。但还没有 `id:` + `Last-Event-ID` 断点续传，工具轮等待期间前端也没有进度提示。
 - **评测集小**：20 题、单资料库。
 - **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
 
@@ -163,3 +163,4 @@ python agent_v3.py
 - 2026-12-25：支持流式输出 SSE（DeepSeek `stream: True`；`agent_v3.py` 新增 `stream_chat()` / `ask_agent_stream()` 拼接 tool_calls 分片；新增 `POST /chat/stream`；网页改为 `getReader()` 边收边画、逐字显示）
 - 2026-12-26：对话历史挪到服务端（`SESSIONS` 按 `session_id` 存 + `MAX_HISTORY = 10` 滑动窗口 + `save_history()`；前端 `localStorage` 记住 `session_id`、不再上传 history；刷新页面后仍能接上“它”指谁）
 - 2026-12-27：流式断线处理——`/chat/stream` 捕获异常发 `error` 事件（`code`: `timeout`/`upstream_disconnect`/`internal`）+ 失败轮不存历史 + 写一行 JSON 结构化日志；`chat.html` 识别 `error` 事件、在同气泡显示红字并可点“🔄 重试”重发（不重复用户气泡）
+- 2026-12-28：前端断网兜底——抽出 `showError()` 统一画红字 + 重试按钮；新增 `ended` 标志（收到 `done` 或 `error` 才为真），流被静默截断（没收到 `done`）时提示“连接中断，回答不完整”；`catch` 分支（后端没开 / 中途断流）也改用 `showError()`，并补一条测试脚本 `test_net_fail_server.py`（模拟断线 / 半截两种情况）
