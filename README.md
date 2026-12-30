@@ -22,8 +22,9 @@
         │  FastAPI (uvicorn)  │   assistant_api.py   :8000
         │  GET /health        │   自动文档 /docs（静态 swagger-ui，本机加载）
         │  POST /chat         │
-        │  POST /chat/stream  │   SSE：token / step / done / error 事件
+        │  POST /chat/stream  │   SSE：每条 `id: N` + `data: ...`（token/step/done/error）
         │  SESSIONS 会话历史   │   {session_id: 最近 10 条消息}（滑动窗口，内存字典）
+        │  STREAMS 流缓冲区    │   {stream_id: [事件...]}，后台线程生成；断线重试可续传
         └─────────┬───────────┘
                   ▼
         ┌─────────────────────┐
@@ -58,6 +59,8 @@
 E:\develop\rag\
 ├─ assistant_api.py        FastAPI 接口（/health、/chat、/chat/stream、/docs）
 ├─ test_stream.py          单独验证 DeepSeek 流式返回（打印每片文字和时间戳）
+├─ test_resume.py          验证断点续传：收 3 条就断开 → 带 stream_id + last_event_id 从断点收完
+├─ test_resume_server.py   8012 模拟服务器：问「半截」→ 8 个字后悄悄断流 → 重试续传（浏览器实测用）
 ├─ agent_v3.py             Agent 核心（3 个工具 + 多步循环 + safe_call_tool 错误处理）
 ├─ agent_v1.py / agent_v2.py  教学用：单工具 / 双工具版
 ├─ rag_v1.py / rag_v2.py   RAG 检索版（v1 纯余弦 / v2 hybrid α=0.5）
@@ -112,7 +115,7 @@ python agent_v3.py
 |---|---|---|
 | GET | `/health` | `{"status": "ok"}` |
 | POST | `/chat` | 请求 `{"question": "...", "session_id": "..."}`（`session_id` 可选，不传按 `"default"`）；后端从 `SESSIONS` 取该会话历史、答完写回并只保留最近 10 条；响应 `{"answer": "...", "steps": [...]}` |
-| POST | `/chat/stream` | 同上请求体，返回 SSE 流（`text/event-stream`）：每条 `data: {...}` + 空行，事件 `type` 为 `token`（几个字）/ `step`（调用了工具）/ `done`（完整 answer + steps）/ `error`（`code` + `message`，流中途出错时发，轮次不写历史）；流发完后才写回历史 |
+| POST | `/chat/stream` | 请求体同上，另有两个**可选**字段：`stream_id`、`last_event_id`（续传用；首次不传）。返回 SSE 流：每条消息 = `id: N` 一行 + `data: {...}` 一行 + 空行，事件 `type` 为 `token`（几个字）/ `step`（调用了工具）/ `done`（完整 answer + steps）/ `error`（`code` + `message`，流中途出错时发，轮次不写历史），每条事件都带 `stream_id`。**生成在后台线程进行**并写入内存缓冲区 `STREAMS`；断线后带 `stream_id` + `last_event_id` 重新 POST，会从编号 `last_event_id + 1` 开始接着发（已生成的直接补发，未生成的继续等） |
 | GET | `/docs` | Swagger UI（js/css 从本机 `/static` 加载，不依赖外网 CDN） |
 | GET | `/` | 网页聊天界面 `static/chat.html`（不在自动文档中显示） |
 
@@ -142,13 +145,14 @@ python agent_v3.py
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
-- **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。前端也做了兜底：收到 `done` 或 `error` 才算本轮“有结局”，流被静默截断（没收到 `done`）会提示“连接中断，回答不完整”；`fetch` / `reader.read()` 抛错（后端没开、连接断开）也统一走 `showError()` 红字 + 重试按钮。但还没有 `id:` + `Last-Event-ID` 断点续传，工具轮等待期间前端也没有进度提示。
+- **流式已支持断点续传，但缓冲区在内存里**：`/chat/stream` 生成在后台线程跑、事件存 `STREAMS`（`{stream_id: [...]}`），每条 SSE 带 `id: N` 编号；前端记住 `currentStreamId` + `lastEventId`，断流（静默截断或 `reader.read()` 抛错）后点“重试”会带着它们重发，后端从 `last_event_id + 1` 接着发。**局限**：`STREAMS` 是内存字典——重启 uvicorn 全丢、多 worker 各存各的、**永不清理（内存只增不减，无过期时间）**；续传仅对“网络断”有意义，后端 `error` 事件表示这条流已结束，重试会开新流；重试会先删掉旧气泡，续传途中只显示后半截，直到收到 `done` 才用完整 `answer` 补全整段；`id:` 是手写在请求体里模拟的（我们的前端用 `fetch` 而不是浏览器自带 `EventSource`，不会自动发 `Last-Event-ID` 请求头）。
+- **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。前端也做了兜底：收到 `done` 或 `error` 才算本轮“有结局”，流被静默截断（没收到 `done`）会提示“连接中断，回答不完整”；`fetch` / `reader.read()` 抛错（后端没开、连接断开）也统一走 `showError()` 红字 + 重试按钮。工具轮等待期间前端还没有进度提示。
 - **评测集小**：20 题、单资料库。
 - **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
 
 ## 后续可以做的
 
-- 流式升级：断线重连（`id:` + `Last-Event-ID`）、工具轮进度事件；经 nginx 部署时关闭代理缓冲
+- 流式升级：`STREAMS` 加过期清理/上限；工具轮进度事件；经 nginx 部署时关闭代理缓冲
 - 多轮对话升级：`SESSIONS` 改存 Redis/数据库 + 过期清理；`session_id` 改后端 HttpOnly Cookie；滑动窗口改按 token 或旧对话摘要压缩 + 保留工具调用记录
 - 接口超时 + 指数退避重试；embedding 结果缓存
 - 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
@@ -164,3 +168,4 @@ python agent_v3.py
 - 2026-12-26：对话历史挪到服务端（`SESSIONS` 按 `session_id` 存 + `MAX_HISTORY = 10` 滑动窗口 + `save_history()`；前端 `localStorage` 记住 `session_id`、不再上传 history；刷新页面后仍能接上“它”指谁）
 - 2026-12-27：流式断线处理——`/chat/stream` 捕获异常发 `error` 事件（`code`: `timeout`/`upstream_disconnect`/`internal`）+ 失败轮不存历史 + 写一行 JSON 结构化日志；`chat.html` 识别 `error` 事件、在同气泡显示红字并可点“🔄 重试”重发（不重复用户气泡）
 - 2026-12-28：前端断网兜底——抽出 `showError()` 统一画红字 + 重试按钮；新增 `ended` 标志（收到 `done` 或 `error` 才为真），流被静默截断（没收到 `done`）时提示“连接中断，回答不完整”；`catch` 分支（后端没开 / 中途断流）也改用 `showError()`，并补一条测试脚本 `test_net_fail_server.py`（模拟断线 / 半截两种情况）
+- 2026-12-30：断点续传（`id:` 编号 + `stream_id`/`last_event_id`）——`/chat/stream` 生成挪到后台线程并写入 `STREAMS` 缓冲区，每条 SSE 变成 `id: N` + `data: {...}`；续传请求从 `last_event_id + 1` 接着发；`chat.html` 解析 `id:` 行记录 `lastEventId`/`currentStreamId`，断流重试时带回；新增 `test_resume.py`（Python 实测）+ `test_resume_server.py`（8012 模拟断流浏览器实测）

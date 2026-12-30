@@ -117,7 +117,7 @@
       // 滚动条拉到底，最新消息看得见
     }
 
-    function showError(botDiv, q, message) {
+    function showError(botDiv, q, message, resumeStreamId, resumeLastId) {
       // 在助手气泡里画： try {红色错误文字 + 重试按钮（error 事件和网络异常共用这一份）
       const errDiv = document.createElement("div");
       // 新建一个小 div，专门放错误文字
@@ -139,12 +139,12 @@
         // 点按钮时执行这个函数
         botDiv.remove();
         // 删掉这个失败的气泡（半截答案 + 红字一起消失）
-        ask(q, true);
+        ask(q, true, resumeStreamId, resumeLastId);
         // 用同一个问题重发；true = 这是重试，别再显示一遍用户气泡
       };
       botDiv.appendChild(retryBtn);
       // 把按钮放进气泡里
-    } async function ask(text, isRetry) {
+    } async function ask(text, isRetry, resumeStreamId, resumeLastId) {
       // async = 异步函数，里面可以用 await 等网络请求
       // isRetry（新增）：传 true 表示这是"重试"，不再重复显示用户气泡
       const q = (text !== undefined ? text : input.value).trim();
@@ -166,6 +166,10 @@
       // botDiv：助手回答气泡的 div（先在 try 外面声明，这样 catch 里也能用）
       let ended = false;
       // ended：这一轮有没有"结局"（收到 done 或 error 才算有）
+      let currentStreamId = resumeStreamId || null;
+      // currentStreamId：这条流的编号（从后端事件里拿到；续传时用传进来的）
+      let lastEventId = (resumeLastId === undefined ? -1 : resumeLastId);
+      // lastEventId：已经收到的最后一个事件编号（第一次是 -1）
       try {
         const resp = await fetch("/chat/stream", {
           // ★ 改：发给流式接口 /chat/stream
@@ -173,7 +177,8 @@
           // 方法 POST，和 FastAPI 的 @app.post("/chat/stream") 对应
           headers: { "Content-Type": "application/json" },
           // 告诉后端：请求体是 JSON 格式
-           body: JSON.stringify({ question: q, session_id: sessionId }),
+          body: JSON.stringify({ question: q, session_id: sessionId,
+            stream_id: resumeStreamId || "", last_event_id: (resumeLastId === undefined ? -1 : resumeLastId) }),
           // 请求体：问题和会话编号转成 JSON 字符串
         });
         if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -216,10 +221,20 @@
           // 最后一段可能不完整，放回 buffer 等下次拼
           for (const part of parts) {
             // 逐个处理已经完整的事件
-            if (!part.startsWith("data: ")) continue;
-            // 不是 data 行就跳过
-            const ev = JSON.parse(part.slice(6));
+            const lines = part.split("\n");
+            // 每条事件现在 = 若干行：id: N / data: {...}，按行拆开
+            const dataLine = lines.find(l => l.startsWith("data: "));
+            // 找 data: 那一行
+            if (!dataLine) continue;
+            // 没有 data 行就跳过（比如空段）
+            const idLine = lines.find(l => l.startsWith("id: "));
+            // 找 id: 那一行
+            if (idLine) lastEventId = Number(idLine.slice(4));
+            // 记下"已经收到几号"，续传时发回给后端
+            const ev = JSON.parse(dataLine.slice(6));
             // 去掉 "data: "，JSON 字符串 → 对象
+            if (ev.stream_id) currentStreamId = ev.stream_id;
+            // 后端每条事件都贴了流编号，记下来，重试时要用
             if (ev.type === "token") {
               answer += ev.text;
               // 拼上这几个字
@@ -278,7 +293,7 @@
         }
       
 if (!ended) {
-        showError(botDiv, q, "连接中断，回答不完整，请重试");
+        showError(botDiv, q, "连接中断，回答不完整，请重试", currentStreamId, lastEventId);
         // 流结束了却没收到 done 或 error = 半路被掐断（C 情况），给红字 + 重试
       }
       } catch (err) {
@@ -288,7 +303,7 @@ if (!ended) {
         // 删掉"思考中…"（已删过也没事）
         if (!botDiv) botDiv = addMsg("", "bot");
         // 如果气泡还没建（例如 fetch 一开始就失败），先建一个空的助手气泡
-        if (!ended) showError(botDiv, q, "连接失败：" + err.message + "（请确认后端服务还开着）");
+        if (!ended) showError(botDiv, q, "连接失败：" + err.message + "（请确认后端服务还开着）", currentStreamId, lastEventId);
         // 改用公共函数：红字 + 重试按钮（中途断线时已收到的半截字还留在原气泡里） ;
         // 显示错误提示
       } finally {

@@ -10,6 +10,8 @@ import pathlib
 import json
 import logging                                       # 新增：Python 自带的日志模块
 import time                                          # 新增：用来取当前时间
+import threading                                     # 新增：后台线程——让生成不依赖客户端连接
+import uuid                                          # 新增：给每条"流"起个编号
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -39,11 +41,12 @@ def custom_docs():
 
 SESSIONS = {}      # 服务端对话历史：{"会话编号": [{"role": "user", "content": "..."}, ...]}
 MAX_HISTORY = 10   # 滑动窗口：每个会话最多保留最近 10 条消息（= 5 轮问答）
-
-
+STREAMS = {}       # 新增：所有"流"的缓冲区 {"流编号": {"events": [...], "finished": False, "cond": Condition}}
 class ChatRequest(BaseModel):
     question: str                  # 请求体：{"question": "..."}
     session_id: str = "default"    # 会话编号：浏览器传来的标识；老请求不传就用 "default"
+    stream_id: str = ""            # 新增：续传时传上次的流编号；第一次发空字符串
+    last_event_id: int = -1        # 新增：续传时传已经收到的最后一个事件编号；第一次发 -1
 
 
 class ChatResponse(BaseModel):
@@ -80,37 +83,78 @@ def chat_page():
     return FileResponse(str(STATIC_DIR / "chat.html"))
 
 
+def _classify_error(e):
+    """把异常分成三类，返回错误码"""
+    if isinstance(e, TimeoutError):                         # 超时（TimeoutError 是 OSError 的子类，必须先判）
+        return "timeout"                                    # 错误码：超时
+    elif isinstance(e, (ConnectionError, OSError)):         # 连接断了/网络类错误（urllib 的 URLError 也是 OSError）
+        return "upstream_disconnect"                        # 错误码：上游连接断开
+    else:                                                   # 其他没预料到的错误
+        return "internal"                                   # 错误码：内部错误
+
+
+def _run_generation(stream_id, question, history, session_id):
+    """在后台线程里把整轮回答生成完，事件一条一条追加进 STREAMS[stream_id]["events"]"""
+    stream = STREAMS[stream_id]                             # 取出这条流的"缓冲区"
+    answer = ""                                             # 完整回答（等 done 事件来了再填）
+    finished = False                                        # 这一轮有没有正常拿到 done
+    try:
+        for ev in ask_agent_stream(question, history):      # 逐条事件产生（和以前一样）
+            if ev["type"] == "done":                        # 是结束事件
+                answer = ev["answer"]                       # 记下完整回答
+                finished = True                             # 标记：正常拿到了
+            with stream["cond"]:                            # 加锁：同一时间只让一个线程碰 events 列表
+                stream["events"].append(ev)                 # 把事件放进缓冲区
+                stream["cond"].notify_all()                 # 叫醒所有在等新事件的"读流者"
+    except Exception as e:                                  # 生成中途出错了（比如 DeepSeek 断线）
+        code = _classify_error(e)                           # 先分类得到错误码
+        logging.error(json.dumps({
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),     # 时间
+            "level": "ERROR",                               # 级别
+            "code": code,                                   # 错误码
+            "session_id": session_id,                       # 会话编号
+            "message": str(e),                              # 错误内容（不写用户问题，保护隐私）
+        }, ensure_ascii=False))                             # 中文原样输出
+        err = {"type": "error", "code": code, "message": "服务出错：" + str(e)}
+        with stream["cond"]:                                # 加锁
+            stream["events"].append(err)                    # 把 error 事件也放进缓冲区（续传的人也能看到）
+            stream["cond"].notify_all()                     # 叫醒等待的人
+    if finished:                                            # 只有完整拿到回答才存历史（只存一次：生成只跑一次）
+        save_history(session_id, question, answer)          # 存回服务端历史
+    with stream["cond"]:                                    # 加锁
+        stream["finished"] = True                           # 标记：这条流生成结束了（成功或出错都算）
+        stream["cond"].notify_all()                         # 叫醒等待的人：不会再有新事件了
+
+
 @app.post("/chat/stream")
 def chat_stream(req: ChatRequest):
-    """流式接口：回答边生成边发出去（SSE 格式：每条消息是 data: {...} 加两个换行）"""
-    def event_gen():
-        history = SESSIONS.get(req.session_id, [])              # 取这个会话之前的对话
-        answer = ""                                             # 等 done 事件来了再填完整回答
-        finished = False                                        # 标记：完整回答是不是已经拿到了
-        try:
-            for ev in ask_agent_stream(req.question, history):  # 逐条事件产生
-                if ev["type"] == "done":                        # 是结束事件
-                    answer = ev["answer"]                       # 记下完整回答
-                    finished = True                             # 标记：这一轮完整结束了
-                yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
-       
-        except Exception as e:                                  # 中途出错了（比如 DeepSeek 断线）
-            if isinstance(e, TimeoutError):                     # 第 1 个判断：超时（TimeoutError 是 OSError 的子类，必须先判）
-                code = "timeout"                                # 错误码：超时
-            elif isinstance(e, (ConnectionError, OSError)):     # 第 2 个判断：连接断了/网络类错误（urllib 的 URLError 也是 OSError）
-                code = "upstream_disconnect"                    # 错误码：上游连接断开
-            else:                                               # 其他没预料到的错误
-                code = "internal"                               # 错误码：内部错误
-            logging.error(json.dumps({
-                "time": time.strftime("%Y-%m-%d %H:%M:%S"),   # 时间：出错的时刻
-                "level": "ERROR",                             # 级别：出错
-                "code": code,                                 # 错误码：哪种错（timeout / upstream_disconnect / internal）
-                "session_id": req.session_id,                 # 会话编号：是哪个用户在聊
-                "message": str(e),                            # 具体错误内容（写的是错误信息，不是用户的问题，保护隐私）
-            }, ensure_ascii=False))                           # ensure_ascii=False：中文原样输出，不变成 \uXXXX
-            err = {"type": "error", "code": code, "message": "服务出错：" + str(e)}  # 造 error 事件，多了 code 字段
+    """流式接口：每条 SSE 消息带编号 id: N；断线重试带 stream_id + last_event_id 从断点接着发"""
+    if req.stream_id and req.stream_id in STREAMS:          # 续传：带了流编号，而且这条流还在内存里
+        stream_id = req.stream_id                           # 用旧流的编号
+        stream = STREAMS[stream_id]                         # 拿到旧流的缓冲区
+        start = req.last_event_id + 1                       # 从"已经收到的最后一个编号"的下一条开始发
+    else:                                                   # 全新的一轮
+        stream_id = uuid.uuid4().hex[:8]                    # 随机生成 8 位流编号
+        stream = {"events": [], "finished": False, "cond": threading.Condition()}  # 新缓冲区 + 锁
+        STREAMS[stream_id] = stream                         # 存进全局字典，续传时才找得到
+        history = SESSIONS.get(req.session_id, [])          # 取这个会话之前的对话（此刻拍个快照）
+        t = threading.Thread(target=_run_generation,        # 新建后台线程，专门跑生成
+                             args=(stream_id, req.question, history, req.session_id),
+                             daemon=True)                   # daemon=True：随主进程一起结束
+        t.start()                                           # 启动线程（不等它，立刻往下走）
+        start = 0                                           # 新流从第 0 号开始发
 
-            yield "data: " + json.dumps(err, ensure_ascii=False) + "\n\n"          # 通过流发给前端
-        if finished:                                            # 只有完整拿到回答，才存历史
-            save_history(req.session_id, req.question, answer)  # 存回服务端历史
+    def event_gen():
+        i = start                                           # 下一个要发的事件编号
+        while True:                                         # 一直循环到流结束
+            with stream["cond"]:                            # 加锁
+                while i >= len(stream["events"]) and not stream["finished"]:
+                    stream["cond"].wait(timeout=0.1)        # 还没生成到 i 号 → 等 0.1 秒再来看（生成线程会 notify）
+            if i < len(stream["events"]):                   # 缓冲区里有第 i 号事件了
+                ev = dict(stream["events"][i], stream_id=stream_id)  # 复制一份并贴上流编号
+                yield "id: " + str(i) + "\n" + "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+                i += 1                                      # 下一条
+            else:                                           # 没有第 i 号了（且流已结束）
+                break                                       # 结束这条连接
+
     return StreamingResponse(event_gen(), media_type="text/event-stream")
