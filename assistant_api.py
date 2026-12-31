@@ -42,6 +42,8 @@ def custom_docs():
 SESSIONS = {}      # 服务端对话历史：{"会话编号": [{"role": "user", "content": "..."}, ...]}
 MAX_HISTORY = 10   # 滑动窗口：每个会话最多保留最近 10 条消息（= 5 轮问答）
 STREAMS = {}       # 新增：所有"流"的缓冲区 {"流编号": {"events": [...], "finished": False, "cond": Condition}}
+STREAM_TTL = 300   # 新增：已结束的流在内存里保留多少秒（300 秒 = 5 分钟），过期就清理
+MAX_STREAMS = 100  # 新增：STREAMS 最多保留多少条流，超过就淘汰最老的已结束流
 class ChatRequest(BaseModel):
     question: str                  # 请求体：{"question": "..."}
     session_id: str = "default"    # 会话编号：浏览器传来的标识；老请求不传就用 "default"
@@ -121,12 +123,30 @@ def _run_generation(stream_id, question, history, session_id):
             stream["cond"].notify_all()                     # 叫醒等待的人
     if finished:                                            # 只有完整拿到回答才存历史（只存一次：生成只跑一次）
         save_history(session_id, question, answer)          # 存回服务端历史
+   
     with stream["cond"]:                                    # 加锁
+        stream["finished_at"] = time.time()                 # 新增：记下结束时刻（1970 年起到现在的秒数，浮点数，方便相减）
         stream["finished"] = True                           # 标记：这条流生成结束了（成功或出错都算）
         stream["cond"].notify_all()                         # 叫醒等待的人：不会再有新事件了
 
 
-@app.post("/chat/stream")
+
+def _cleanup_streams():
+    """清理 STREAMS：先删「已结束且放了超过 TTL」的流；删完还超上限，再淘汰最老的已结束流"""
+    now = time.time()                                       # 现在的时刻（epoch 秒）
+    for sid in list(STREAMS.keys()):                        # 复制一份编号名单再遍历（边遍历边删字典才不报错）
+        s = STREAMS[sid]                                    # 取出这条流
+        if s["finished"] and now - s["finished_at"] > STREAM_TTL:  # 已结束 且 结束到现在超过 TTL 秒
+            del STREAMS[sid]                                # 从字典里删掉（内存释放）
+    if len(STREAMS) > MAX_STREAMS:                          # 清理过期后还是超过上限
+        finished_ids = [sid for sid in STREAMS if STREAMS[sid]["finished"]]  # 只挑已结束的（没结束的不能删）
+        finished_ids.sort(key=lambda sid: STREAMS[sid]["finished_at"])       # 按结束时间从旧到新排
+        for sid in finished_ids:                            # 从最老的开始删
+            if len(STREAMS) <= MAX_STREAMS:                 # 已经降到上限以内
+                break                                       # 停手
+            del STREAMS[sid]                                # 删掉这条
+
+@app.post("/chat/stream")            
 def chat_stream(req: ChatRequest):
     """流式接口：每条 SSE 消息带编号 id: N；断线重试带 stream_id + last_event_id 从断点接着发"""
     if req.stream_id and req.stream_id in STREAMS:          # 续传：带了流编号，而且这条流还在内存里
@@ -134,8 +154,9 @@ def chat_stream(req: ChatRequest):
         stream = STREAMS[stream_id]                         # 拿到旧流的缓冲区
         start = req.last_event_id + 1                       # 从"已经收到的最后一个编号"的下一条开始发
     else:                                                   # 全新的一轮
+        _cleanup_streams()                                  # 新增：每次新开流前，顺手清理一次（懒清理，不用额外定时器）
         stream_id = uuid.uuid4().hex[:8]                    # 随机生成 8 位流编号
-        stream = {"events": [], "finished": False, "cond": threading.Condition()}  # 新缓冲区 + 锁
+        stream = {"events": [], "finished": False, "finished_at": None, "cond": threading.Condition()}  # 新缓冲区 + 锁 + 结束时间（还没结束先 None）
         STREAMS[stream_id] = stream                         # 存进全局字典，续传时才找得到
         history = SESSIONS.get(req.session_id, [])          # 取这个会话之前的对话（此刻拍个快照）
         t = threading.Thread(target=_run_generation,        # 新建后台线程，专门跑生成

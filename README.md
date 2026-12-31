@@ -24,7 +24,7 @@
         │  POST /chat         │
         │  POST /chat/stream  │   SSE：每条 `id: N` + `data: ...`（token/step/done/error）
         │  SESSIONS 会话历史   │   {session_id: 最近 10 条消息}（滑动窗口，内存字典）
-        │  STREAMS 流缓冲区    │   {stream_id: [事件...]}，后台线程生成；断线重试可续传
+        │  STREAMS 流缓冲区    │   {stream_id: {events, finished, finished_at}}，后台线程生成；断线重试可续传；TTL 300s / 上限 100（懒清理）
         └─────────┬───────────┘
                   ▼
         ┌─────────────────────┐
@@ -61,6 +61,7 @@ E:\develop\rag\
 ├─ test_stream.py          单独验证 DeepSeek 流式返回（打印每片文字和时间戳）
 ├─ test_resume.py          验证断点续传：收 3 条就断开 → 带 stream_id + last_event_id 从断点收完
 ├─ test_resume_server.py   8012 模拟服务器：问「半截」→ 8 个字后悄悄断流 → 重试续传（浏览器实测用）
+├─ test_cleanup.py         验证 STREAMS 清理：过期删 / 未过期留 / 未结束不删 / 超上限淘汰最老
 ├─ agent_v3.py             Agent 核心（3 个工具 + 多步循环 + safe_call_tool 错误处理）
 ├─ agent_v1.py / agent_v2.py  教学用：单工具 / 双工具版
 ├─ rag_v1.py / rag_v2.py   RAG 检索版（v1 纯余弦 / v2 hybrid α=0.5）
@@ -145,14 +146,14 @@ python agent_v3.py
 - **无鉴权/无限流**：接口只监听 127.0.0.1，但没有用户认证和调用频率限制。
 - **无重试/超时兜底**：embedding 接口偶发 HTTP 400 时本次请求会变成工具错误（不崩溃但不自动重试）。
 - **每次启动重新 embed**：18 块资料每次启动都调 bge-m3；数据大时应缓存/入库。
-- **流式已支持断点续传，但缓冲区在内存里**：`/chat/stream` 生成在后台线程跑、事件存 `STREAMS`（`{stream_id: [...]}`），每条 SSE 带 `id: N` 编号；前端记住 `currentStreamId` + `lastEventId`，断流（静默截断或 `reader.read()` 抛错）后点“重试”会带着它们重发，后端从 `last_event_id + 1` 接着发。**局限**：`STREAMS` 是内存字典——重启 uvicorn 全丢、多 worker 各存各的、**永不清理（内存只增不减，无过期时间）**；续传仅对“网络断”有意义，后端 `error` 事件表示这条流已结束，重试会开新流；重试会先删掉旧气泡，续传途中只显示后半截，直到收到 `done` 才用完整 `answer` 补全整段；`id:` 是手写在请求体里模拟的（我们的前端用 `fetch` 而不是浏览器自带 `EventSource`，不会自动发 `Last-Event-ID` 请求头）。
+- **流式已支持断点续传，但缓冲区在内存里**：`/chat/stream` 生成在后台线程跑、事件存 `STREAMS`（`{stream_id: {events, finished, finished_at}}`），每条 SSE 带 `id: N` 编号；前端记住 `currentStreamId` + `lastEventId`，断流（静默截断或 `reader.read()` 抛错）后点“重试”会带着它们重发，后端从 `last_event_id + 1` 接着发。**清理**：每条流结束（成功或出错）时记下 `finished_at`；每次新开流前顺手调用 `_cleanup_streams()`（懒清理）——①删掉“已结束且结束超过 `STREAM_TTL` = 300 秒”的流 ②还超过 `MAX_STREAMS` = 100 条时，按结束时间从老到新淘汰已结束的流（没结束的不删）。**局限**：`STREAMS` 是内存字典——重启 uvicorn 全丢、多 worker 各存各的；清理只在有人新开流时触发（很久没人问就不清）；已结束超过 5 分钟的流再续传会续不上、被当成新问题重跑；续传仅对“网络断”有意义，后端 `error` 事件表示这条流已结束，重试会开新流；重试会先删掉旧气泡，续传途中只显示后半截，直到收到 `done` 才用完整 `answer` 补全整段；`id:` 是手写在请求体里模拟的（我们的前端用 `fetch` 而不是浏览器自带 `EventSource`，不会自动发 `Last-Event-ID` 请求头）。
 - **流式仍无自动重连**：中途出错已能优雅处理——后端捕获异常发 `error` 事件（`code` 为 `timeout` / `upstream_disconnect` / `internal`）、不存半截历史、记一行 JSON 日志；前端在同一气泡显示红字并可点“重试”重发。前端也做了兜底：收到 `done` 或 `error` 才算本轮“有结局”，流被静默截断（没收到 `done`）会提示“连接中断，回答不完整”；`fetch` / `reader.read()` 抛错（后端没开、连接断开）也统一走 `showError()` 红字 + 重试按钮。工具轮等待期间前端还没有进度提示。
 - **评测集小**：20 题、单资料库。
 - **规则资料是手工整理**：与毕设代码一致，但代码改了资料不会自动更新。
 
 ## 后续可以做的
 
-- 流式升级：`STREAMS` 加过期清理/上限；工具轮进度事件；经 nginx 部署时关闭代理缓冲
+- 流式升级：工具轮进度事件；经 nginx 部署时关闭代理缓冲；`STREAMS`/`SESSIONS` 改存 Redis 带过期时间
 - 多轮对话升级：`SESSIONS` 改存 Redis/数据库 + 过期清理；`session_id` 改后端 HttpOnly Cookie；滑动窗口改按 token 或旧对话摘要压缩 + 保留工具调用记录
 - 接口超时 + 指数退避重试；embedding 结果缓存
 - 用 BM25 替代手写 bigram；引入向量库（Chroma/FAISS）
@@ -169,3 +170,4 @@ python agent_v3.py
 - 2026-12-27：流式断线处理——`/chat/stream` 捕获异常发 `error` 事件（`code`: `timeout`/`upstream_disconnect`/`internal`）+ 失败轮不存历史 + 写一行 JSON 结构化日志；`chat.html` 识别 `error` 事件、在同气泡显示红字并可点“🔄 重试”重发（不重复用户气泡）
 - 2026-12-28：前端断网兜底——抽出 `showError()` 统一画红字 + 重试按钮；新增 `ended` 标志（收到 `done` 或 `error` 才为真），流被静默截断（没收到 `done`）时提示“连接中断，回答不完整”；`catch` 分支（后端没开 / 中途断流）也改用 `showError()`，并补一条测试脚本 `test_net_fail_server.py`（模拟断线 / 半截两种情况）
 - 2026-12-30：断点续传（`id:` 编号 + `stream_id`/`last_event_id`）——`/chat/stream` 生成挪到后台线程并写入 `STREAMS` 缓冲区，每条 SSE 变成 `id: N` + `data: {...}`；续传请求从 `last_event_id + 1` 接着发；`chat.html` 解析 `id:` 行记录 `lastEventId`/`currentStreamId`，断流重试时带回；新增 `test_resume.py`（Python 实测）+ `test_resume_server.py`（8012 模拟断流浏览器实测）
+- 2026-12-31：`STREAMS` 过期清理与容量上限——流结束时记录 `finished_at`；新增 `_cleanup_streams()`（删已结束且超过 `STREAM_TTL` = 300 秒的流；超过 `MAX_STREAMS` = 100 条时按结束时间淘汰最老的已结束流），每次新开流前调用（懒清理）；新增 `test_cleanup.py` 验证 4 种情况
